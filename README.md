@@ -16,7 +16,7 @@ Hermes Attention supports local gateways and remote gateways connected to Hermes
 - Adjust the volume, repeat interval and maximum alert duration.
 - Get alerts for action approvals, questions and choices, or both.
 - Use your own recording or a spoken message instead of a built-in sound.
-- Turn alerts on or off from the bell in the top-right corner.
+- Turn alerts on or off from the bell next to the message box.
 - The interface follows the Hermes language, with English fallback. Your saved speech message stays as you wrote it.
 
 Built-in sounds work offline. You do not need to set up speech generation to use the alarm.
@@ -32,7 +32,7 @@ You need Hermes Desktop with plugin support. The unified package requires **Herm
 1. Open **Capabilities → Plugins** in Hermes Desktop and browse the plugin marketplace.
 2. Search for **Hermes Attention**.
 3. If it is listed for your Hermes version, choose **Install**, review the installation prompt, and enable its **Desktop** component if it is not already on.
-4. Right-click the bell in the top-right corner to open the plugin settings. Start with a comfortable volume and click **Test**.
+4. Right-click the bell beside the message box to open the plugin settings. Start with a comfortable volume and click **Test**.
 
 Marketplace availability depends on the catalog and your Hermes version. If Hermes Attention is not listed or cannot be installed there, use the [manual GitHub installation](#manual-github-installation-fallback) below.
 
@@ -78,9 +78,9 @@ That is all you need for built-in sounds and custom recordings. Spoken messages 
 
 ## Use the alarm
 
-The bell lives in the top-right corner of Hermes:
+The bell is to the left of the **+** button in the chat composer. When the composer is not visible, alerts still work, and you can open the settings by searching for **Hermes Attention** in the command palette.
 
-![Hermes Desktop toolbar with the Attention bell highlighted in red](docs/assets/hermes-attention-icon.png)
+![Hermes Desktop chat composer with the Attention bell highlighted in red](docs/assets/hermes-attention-icon.png)
 
 - **Left-click** the bell to turn alerts on or off. A filled bell means on; a crossed-out outline means off.
 - **Right-click** the bell to open the Hermes Attention settings directly.

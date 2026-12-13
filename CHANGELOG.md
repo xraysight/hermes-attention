@@ -2,6 +2,10 @@
 
 Desktop and backend versions are independent. Unreleased entries describe local source changes, not a published release.
 
+## Desktop 1.5.4 / backend API 1.1.0 — 2026-12-13
+
+- Move the alarm bell from the title bar to the left of the chat composer's **+** button so it is visible in the redesigned Desktop interface. Left-click still toggles alerts; right-click opens settings.
+
 ## Desktop 1.5.3 / backend API 1.1.0 — 2026-11-19
 
 - Reconcile the focused chat using its connection-qualified owner when the Desktop SDK exposes it, even when the active gateway inventory belongs to another connection. Do not contact unrelated saved remotes or guess an unresolved owner.

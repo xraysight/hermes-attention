@@ -55,7 +55,7 @@ test('plugin registers settings, scoped listeners, timers and safe disposal',()=
  const {plugin}=load({sdk:{host:{navigate(){},state:{}}}});
  assert.equal(typeof plugin?.register,'function','plugin registration missing');
  const ctx={storage:{get:(k,f)=>f,set(){}},register:c=>registrations.push(c),registerSettingsPage:p=>settings.push(p),onEvent:(t,cb)=>events.push([t,cb]),setInterval:(cb,ms)=>timers.push([cb,ms]),onDispose:cb=>disposers.push(cb)};
- plugin.register(ctx);assert.equal(settings[0].id,'alarm');assert.ok(registrations.some(c=>c.area==='titleBar.right'));assert.ok(!registrations.some(c=>c.area==='statusBar.right'));
+ plugin.register(ctx);assert.equal(settings[0].id,'alarm');assert.deepEqual(registrations.filter(c=>c.id==='bell').map(c=>c.area),['composer.leading']);
  assert.ok(events.some(([t])=>t==='*'));assert.ok(timers.length>0);assert.ok(disposers.length>0);
  disposers.forEach(fn=>fn());
 });
@@ -270,13 +270,13 @@ test('settings omit manual generation and ready notices but retain progress and 
  api.plugin.register(ctx);const w=pages[0].render(),r=w.props.model;r.media.speech={text:'Saved text',language:'pl-PL'};r.note={key:'generatingNote',args:[]};r.error={key:'generateFailed',args:['Connection offline']};
  const rendered=JSON.stringify(w.type(w.props));assert.ok(!rendered.includes('Generate TTS'),'manual generation button and its instructions must be absent');assert.ok(!rendered.includes('Recording ready'),'success notices must be absent');assert.ok(rendered.includes('Generating a recording'));assert.ok(rendered.includes('Connection offline'));
 });
-test('titlebar right click opens settings directly without toggling the live alarm',()=>{
+test('composer bell sits before the add button and right click opens settings without toggling the alarm',()=>{
  for(const withMenuSDK of [true,false]){
   const registrations=[],navigations=[];let saved=null,stops=0,writes=0;
   const menu=withMenuSDK?{ContextMenu:'context-root',ContextMenuTrigger:'context-trigger',ContextMenuContent:'context-content',ContextMenuItem:'context-item'}:{};
   const {plugin}=load({sdk:{host:{state:{},navigate:path=>navigations.push(path)},pluginSettingsHref:id=>'/settings?tab=plugins&plugin='+id,...menu},useState:()=>[0,()=>{}],useRef:()=>({}),jsx:(type,props)=>({type,props}),jsxs:(type,props)=>({type,props})});
   const ctx={storage:{get:(key,f)=>key==='settings'?(saved||f):f,set:(key,value)=>{if(key==='settings'){saved=value;writes++}}},register:c=>registrations.push(c),registerSettingsPage(){},onEvent(){},setInterval(){},onDispose(){}};
-  plugin.register(ctx);const wrapper=registrations.find(c=>c.area==='titleBar.right').render(),model=wrapper.props.model;model.player.stop=()=>stops++;
+  plugin.register(ctx);const wrapper=registrations.find(c=>c.id==='bell').render(),model=wrapper.props.model;model.player.stop=()=>stops++;
   const render=()=>wrapper.type(wrapper.props),icon=node=>node.props.children.type(node.props.children.props);
   const rightClick=button=>{
    const enabled=model.settings.enabled,previousStops=stops,previousWrites=writes;let prevented=0,stopped=0;
@@ -287,7 +287,7 @@ test('titlebar right click opens settings directly without toggling the live ala
   };
   let button=render();assert.equal(button.type,'button','no context-menu wrapper should be rendered');
   assert.equal(button.props['data-context-menu-skip'],'','the host capture listener must leave the bell gesture to the plugin');
-  assert.equal(button.props['aria-pressed'],true);assert.equal(button.props.style.WebkitAppRegion,'no-drag');assert.equal(icon(button).props.fill,'currentColor');
+  assert.equal(button.props['aria-pressed'],true);assert.equal(button.props.style.order,-1);assert.equal(icon(button).props.fill,'currentColor');
   rightClick(button);
   button.props.onClick();assert.equal(saved.enabled,false);assert.equal(stops,1);
   const off=render();assert.equal(off.props['aria-pressed'],false);assert.equal(icon(off).props.fill,'none');assert.ok(icon(off).props.children.some(n=>n&&n.props?.d==='M3 3l18 18'));
