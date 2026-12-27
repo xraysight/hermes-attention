@@ -2,7 +2,7 @@
 
 Desktop and backend versions are independent. Unreleased entries describe local source changes, not a published release.
 
-## Desktop 1.6.0 / backend API 1.1.0 — Unreleased
+## Desktop 1.6.0 / backend API 1.1.0 — 2026-12-27
 
 - Use the Hermes Python SDK for automatic speech and pass the requesting profile's services to the synthesis worker. Previously, the worker could use the gateway's launch profile instead. The unified package now requires Hermes Agent 1.1.0 or later.
 - Keep explicit language selection on Edge TTS, the existing HTTP response format, local recordings and alert behavior unchanged.
