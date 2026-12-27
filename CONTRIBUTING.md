@@ -4,7 +4,7 @@ Maintainer/author: **xraysight**. Contributions must be compatible with the [MIT
 
 ## Development checks
 
-Use Node.js 22+ and an isolated Python virtual environment. From the source root, create the environment:
+Use Node.js 22+, Python 3.12 and a separate checkout of [Hermes Agent v1.1.0](https://github.com/NousResearch/hermes-agent/tree/v1.1.0) beside this repository. The Python SDK ships with Hermes. From the plugin source root, create the environment:
 
 ```bash
 python -m venv .venv
@@ -14,13 +14,17 @@ Activate it using the command appropriate for your shell, then install the devel
 
 ```bash
 python -m pip install -r requirements-dev.lock
+export PYTHONPATH="$(cd ../hermes-agent && pwd)"
+export HERMES_HOME="$(mktemp -d)"
 node --check desktop/plugin.js
 node --test desktop/tests/attention.test.cjs
+python -m hermes_cli.main plugins manifest . --check
+python -m hermes_cli.main plugins validate . --require-sdk
 python -m pytest backend/tests tests -q
 python scripts/build.py
 ```
 
-Use `requirements-dev.lock` for the verified development/CI environment, not to modify an installed Hermes runtime. `requirements-dev.txt` records the broader dependency constraints; regenerate the lock deliberately and rerun all tests when updating dependencies. Do not use real TTS providers or network speech generation in automated tests. The backend tests stub Hermes imports and synthesis boundaries; keep those guards intact.
+The example uses Bash. In PowerShell, set `$env:PYTHONPATH` to the Hermes checkout and `$env:HERMES_HOME` to an empty test directory. Use `requirements-dev.lock` for development/CI only, never to modify an installed Hermes runtime. `requirements-dev.txt` records the broader constraints. Regenerate the lock deliberately and rerun all tests when updating dependencies. Keep synthesis offline: use synthetic audio and fake providers, never network TTS.
 
 ## Change requirements
 
@@ -29,7 +33,8 @@ Use `requirements-dev.lock` for the verified development/CI environment, not to 
 - Use synthetic examples only. Never copy installed-plugin state, private recordings, logs, credentials, screenshots, user configuration, absolute personal paths or another repository into this source tree.
 - Keep all approval decisions with the user. Do not add approval/answer RPCs, transcript fetching, credential access or broad remote discovery to an attention feature.
 - Preserve connection/profile/session/prompt isolation, authoritative settlement/reconciliation, disconnected-scope suspension, multi-window sound ownership and unload cleanup.
-- Keep TTS triggered by committed edits or an explicit Test request rather than keystrokes or page mount. Test may prepare missing speech, but must reuse matching recordings, join in-flight synthesis and respect playback cancellation. Preserve cache matching, serialization, stale-result rejection and provider-cost disclosure. Do not silently change the configured provider or send conversation content for synthesis.
+- Keep TTS triggered by committed edits or an explicit Test request rather than keystrokes or page mount. Test may prepare missing speech, but must reuse matching recordings, join in-flight synthesis and respect playback cancellation. Preserve cache matching, serialization, stale-result rejection and provider-cost disclosure.
+- Use only the user's alert phrase for synthesis, never conversation content. Respect the requesting profile's provider selection.
 - Preserve backend input validation, output containment/size bounds, sanitized errors and worker-owned cleanup, including after a request times out.
 - Keep package inputs explicitly allowlisted. Public archives must not contain provider-generated speech, personal audio, configuration, caches or virtual environments. The explicitly allowlisted CC0 sample is an exception for verified third-party audio: preserve `THIRD_PARTY_NOTICES.md`, the original asset and byte equality with its embedded data URL. Keep its provenance separate from the code's MIT license.
 - Update the changelog and documentation when user-visible behavior changes. Keep frontend/package/archive version and backend manifest/API versions consistent with their respective contracts.

@@ -7,3 +7,7 @@ pytest>=8,<10
 # Preserve the supported HTTPX TestClient API in the offline test environment.
 starlette>=0.46,<1
 anyio>=4.1,<4.12
+# Hermes CLI for SDK declaration and manifest checks (Hermes source on PYTHONPATH).
+python-dotenv>=1,<2
+rich>=14,<15
+ruamel.yaml>=0.18,<0.19

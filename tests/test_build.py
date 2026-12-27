@@ -84,7 +84,7 @@ def test_repository_package_versions_and_real_archive_agree(tmp_path):
     source = (ROOT / 'desktop/plugin.js').read_text(encoding='utf-8')
     version = re.search(r"\bVERSION='([^']+)'", source).group(1)
     assert manifest['version'] == package['version'] == version
-    assert manifest['requires_hermes'] == '>=0.23.1'
+    assert manifest['requires_hermes'] == '>=1.1.0'
     archive = load_builder().build(ROOT, tmp_path / 'real-package')
     with zipfile.ZipFile(archive) as built:
         assert set(built.namelist()) == set(FILES.values())

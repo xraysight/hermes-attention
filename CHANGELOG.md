@@ -2,6 +2,11 @@
 
 Desktop and backend versions are independent. Unreleased entries describe local source changes, not a published release.
 
+## Desktop 1.6.0 / backend API 1.1.0 — Unreleased
+
+- Use the Hermes Python SDK for automatic speech and pass the requesting profile's services to the synthesis worker. Previously, the worker could use the gateway's launch profile instead. The unified package now requires Hermes Agent 1.1.0 or later.
+- Keep explicit language selection on Edge TTS, the existing HTTP response format, local recordings and alert behavior unchanged.
+
 ## Desktop 1.5.4 / backend API 1.1.0 — 2026-12-13
 
 - Move the alarm bell from the title bar to the left of the chat composer's **+** button so it is visible in the redesigned Desktop interface. Left-click still toggles alerts; right-click opens settings.

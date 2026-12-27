@@ -25,7 +25,7 @@ New installations start in **Sound signal** mode. A ready-to-use **Digital alarm
 
 ## Install
 
-You need Hermes Desktop with plugin support. The unified package requires **Hermes 0.23.1 or newer**. **You do not need to build or compile anything.**
+You need Hermes Desktop with plugin support. The unified package requires **Hermes Agent 1.1.0 or newer**. On older supported hosts, use [v1.5.4](https://github.com/xraysight/hermes-attention/releases/tag/v1.5.4). **You do not need to build or compile anything.**
 
 ### Install in Hermes Desktop (recommended)
 
@@ -137,7 +137,7 @@ If your marketplace or CLI installation already includes the helper, check that 
 
 Enabling the helper is separate from turning on the plugin in Desktop. It uses Hermes' existing connection and security settings; do not run it as a separate public service.
 
-**Compatibility note:** Automatic speech uses Hermes' internal `tools.tts_tool.text_to_speech_tool` helper. This adapter may need adjustment after a Hermes update. The plugin does not read provider credentials itself. Explicit language selection uses Edge TTS instead.
+**Automatic** uses the [Hermes Python SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/sdk) to generate speech with the provider and voice of the profile handling the request. The helper does not read provider credentials or fall back to the gateway's launch profile. If Hermes splits the message into several files, try a shorter message. Saved Desktop recordings are reused as before.
 
 </details>
 

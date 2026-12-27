@@ -1,6 +1,5 @@
 """Optional backend only; no agent tools or hooks are registered."""
 
+from hermes_sdk import Plugin
 
-def register(ctx):
-    """The dashboard loader mounts the API separately when explicitly enabled."""
-    pass
+plugin = Plugin()

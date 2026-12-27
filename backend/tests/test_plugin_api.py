@@ -1,288 +1,286 @@
 import base64
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
+import threading
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from hermes_sdk import Plugin
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+PREFIX = '/api/plugins/hermes-attention'
+AUDIO = b'ID3synthetic fixture'
+
+
+class BoundServices:
+    def __init__(self, home, synthesize=None):
+        self.profile_home = home
+        self.media = types.SimpleNamespace(synthesize=synthesize or self.forbidden)
+
+    @staticmethod
+    def forbidden(text):
+        raise AssertionError('Real TTS must never run')
+
+
+class DashboardServices:
+    def __init__(self, bound=None):
+        self.bound = bound
+        self.access_threads = []
+
+    @property
+    def services(self):
+        self.access_threads.append(threading.current_thread())
+        if self.bound is None:
+            raise RuntimeError('No active profile')
+        return self.bound
 
 
 @pytest.fixture
 def api(monkeypatch, tmp_path):
     source = ROOT / 'dashboard/plugin_api.py'
-    assert source.is_file(), 'Missing synthesis API implementation'
-    constants = types.ModuleType('hermes_constants')
-    constants.get_hermes_home = lambda: tmp_path
-    monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
     spec = importlib.util.spec_from_file_location('attention_test_api', source)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    # The only synthesis boundary is always blocked unless explicitly faked.
-    def forbidden(*args, **kwargs):
-        raise AssertionError('Real TTS must never run')
-    monkeypatch.setattr(module, '_synthesize', forbidden)
     edge = types.ModuleType('edge_tts')
-    edge.Communicate = forbidden
-    edge.list_voices = forbidden
+    edge.Communicate = BoundServices.forbidden
     monkeypatch.setitem(sys.modules, 'edge_tts', edge)
-    return module, tmp_path
+    yield module, tmp_path
+    module._worker.shutdown()
 
 
-def client(api):
+def client(api, services=None):
     app = FastAPI()
-    app.include_router(api[0].router, prefix='/api/plugins/hermes-attention')
-    return TestClient(app)
+    dashboard = services or DashboardServices(BoundServices(api[1]))
+    app.include_router(api[0].dashboard_backend.build_router(dashboard), prefix=PREFIX)
+    return TestClient(app), dashboard
 
 
-def test_synthesizes_once_returns_data_url_and_cleans(api, monkeypatch):
-    module, home = api
+def output(home, data=AUDIO, *, legacy=False, suffix='.mp3'):
+    directory = home / ('audio_cache' if legacy else 'cache/audio')
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ('tts_fixture' + suffix)
+    path.write_bytes(data)
+    return str(path)
+
+
+def post(test_client, body=None):
+    return test_client.post(PREFIX + '/synthesize', json=body if body is not None else {'text': 'Attention'})
+
+
+def test_auto_uses_bound_sdk_once_and_cleans(api):
+    _, home = api
     calls = []
-    audio = b'ID3fake audio fixture'
-    def fake(text, output_path):
-        path = Path(output_path)
-        assert path.is_relative_to(home / 'cache')
-        calls.append((text, path))
-        path.write_bytes(audio)
-        return json.dumps({'success': True, 'file_path': str(path)})
-    monkeypatch.setattr(module, '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'Attention'})
+    def synth(text):
+        calls.append((text, threading.current_thread()))
+        return types.SimpleNamespace(paths=(output(home),))
+    service = DashboardServices(BoundServices(home, synth))
+    c, _ = client(api, service)
+    response = post(c)
     assert response.status_code == 200, response.text
     data = response.json()
-    assert data['mime'] == 'audio/mpeg'
-    assert data['url'] == 'data:audio/mpeg;base64,' + base64.b64encode(audio).decode()
-    assert len(calls) == 1
-    assert calls[0][0] == 'Attention'
-    assert not list((home / 'cache').rglob('*.*'))
-    assert not calls[0][1].parent.exists()
-    assert str(home) not in response.text
+    assert data == {'url': 'data:audio/mpeg;base64,' + base64.b64encode(AUDIO).decode(),
+                    'mime': 'audio/mpeg', 'bytes': len(AUDIO), 'language': 'auto',
+                    'voice': None, 'engine': 'hermes-configured'}
+    assert response.headers['cache-control'] == 'no-store'
+    assert [text for text, _ in calls] == ['Attention']
+    assert calls[0][1] is not service.access_threads[0]
+    assert len(service.access_threads) == 1
+    assert not (home / 'cache/audio/tts_fixture.mp3').exists()
+    assert not (home / 'cache/hermes-attention').exists()
+
+
+def test_routes_bind_each_request_profile(api):
+    homes = [api[1] / 'one', api[1] / 'two']
+    service = DashboardServices()
+    c, _ = client(api, service)
+    seen = []
+    for home in homes:
+        def synth(text, home=home):
+            seen.append(home)
+            return types.SimpleNamespace(paths=(output(home),))
+        service.bound = BoundServices(home, synth)
+        assert post(c).status_code == 200
+    assert seen == homes
+    assert all(not (home / 'cache/audio/tts_fixture.mp3').exists() for home in homes)
+
+
+def test_unbound_post_is_rejected_without_worker(api):
+    c, service = client(api, DashboardServices())
+    assert c.get(PREFIX + '/capabilities').status_code == 200
+    assert post(c).status_code == 503
+    assert len(service.access_threads) == 1
+    assert not api[0]._guard.locked()
 
 
 @pytest.mark.parametrize('body', [{}, {'text': ''}, {'text': ' '}, {'text': 'x' * 501},
                                       {'text': 3}, {'text': None},
                                       {'text': 'ok', 'output_path': '../escape.mp3'}])
-def test_rejects_invalid_request_before_synthesis(api, body):
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json=body)
-    assert response.status_code == 422
-    assert not (api[1] / 'cache').exists()
+def test_rejects_invalid_input_before_binding(api, body):
+    c, service = client(api, DashboardServices())
+    assert c.post(PREFIX + '/synthesize', json=body).status_code == 422
+    assert service.access_threads == []
 
 
 @pytest.mark.parametrize('text', ['x', 'x' * 500])
-def test_accepts_boundary_text_lengths(api, monkeypatch, text):
-    def fake(text, output_path):
-        Path(output_path).write_bytes(b'ID3audio')
-        return json.dumps({'success': True, 'file_path': output_path})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    assert client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': text}).status_code == 200
+def test_accepts_boundary_text_lengths(api, text):
+    service = DashboardServices(BoundServices(api[1], lambda received:
+        types.SimpleNamespace(paths=(output(api[1], received.encode()),))))
+    c, _ = client(api, service)
+    assert post(c, {'text': text, 'language': 'auto'}).status_code == 200
 
 
-@pytest.mark.parametrize('mode', ['error', 'throw', 'invalid_json', 'missing', 'empty', 'outside', 'many'])
-def test_bad_provider_output_is_sanitized_and_cleaned(api, monkeypatch, mode, caplog):
-    module, home = api
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('suffix,mime', [('.mp3', 'audio/mpeg'), ('.wav', 'audio/wav'),
+                                         ('.ogg', 'audio/ogg'), ('.flac', 'audio/flac'),
+                                         ('.m4a', 'audio/mp4')])
+def test_output_directories_and_types(api, legacy, suffix, mime):
+    home = api[1]
+    service = DashboardServices(BoundServices(home, lambda text:
+        types.SimpleNamespace(paths=(output(home, legacy=legacy, suffix=suffix),))))
+    c, _ = client(api, service)
+    response = post(c)
+    assert response.status_code == 200
+    assert response.json()['mime'] == mime
+    assert not (home / ('audio_cache' if legacy else 'cache/audio') / ('tts_fixture' + suffix)).exists()
+
+
+@pytest.mark.parametrize('mode', ['throw', 'empty', 'missing', 'outside', 'symlink', 'directory',
+                                  'unsupported', 'preexisting', 'many', 'many_outside'])
+def test_unsafe_results_are_sanitized_and_preserve_unrelated_files(api, mode, caplog):
+    home = api[1]
     outside = home / 'private.mp3'
-    outside.write_bytes(b'private data must not be read or removed')
-    directories = []
-    def fake(text, output_path):
-        path = Path(output_path)
-        directories.append(path.parent)
-        path.write_bytes(b'ID3partial')
-        (path.parent / 'sidecar.tmp').write_bytes(b'partial')
+    outside.write_bytes(b'PRIVATE')
+    preexisting = home / 'cache/audio/old.mp3'
+    preexisting.parent.mkdir(parents=True)
+    preexisting.write_bytes(b'OLD')
+    if mode == 'symlink':
+        try:
+            (home / 'cache/audio/link.mp3').symlink_to(outside)
+        except OSError:
+            pytest.skip('Creating symbolic links is not permitted')
+        (home / 'cache/audio/link.mp3').unlink()
+    generated = []
+    def synth(text):
         if mode == 'throw':
-            raise RuntimeError('SECRET ' + text)
-        if mode == 'invalid_json':
-            return 'SECRET ' + text
-        if mode == 'error':
-            return json.dumps({'success': False, 'error': 'SECRET ' + text})
+            raise RuntimeError('SECRET private phrase')
         if mode == 'missing':
-            path.unlink()
-        if mode == 'empty':
-            path.write_bytes(b'')
-        return json.dumps({'success': True, 'file_path': str(outside if mode == 'outside' else path),
-                           'file_paths': [str(path), str(outside)] if mode == 'many' else [str(path)]})
-    monkeypatch.setattr(module, '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'private phrase'})
+            return types.SimpleNamespace(paths=(str(home / 'cache/audio/missing.mp3'),))
+        if mode == 'outside':
+            return types.SimpleNamespace(paths=(str(outside),))
+        if mode == 'preexisting':
+            return types.SimpleNamespace(paths=(str(preexisting),))
+        if mode == 'directory':
+            path = home / 'cache/audio/dir.mp3'
+            path.mkdir()
+        elif mode == 'symlink':
+            path = home / 'cache/audio/link.mp3'
+            path.symlink_to(outside)
+        else:
+            path = Path(output(home, b'' if mode == 'empty' else AUDIO,
+                               suffix='.html' if mode == 'unsupported' else '.mp3'))
+            generated.append(path)
+        paths = [str(path)]
+        if mode in ('many', 'many_outside'):
+            second = Path(output(home, AUDIO, suffix='.wav'))
+            generated.append(second)
+            paths.append(str(outside if mode == 'many_outside' else second))
+        return types.SimpleNamespace(paths=tuple(paths))
+    c, _ = client(api, DashboardServices(BoundServices(home, synth)))
+    response = post(c, {'text': 'private phrase'})
     assert response.status_code == 502
     assert 'SECRET' not in response.text + caplog.text
     assert 'private phrase' not in response.text + caplog.text
-    assert outside.read_bytes() == b'private data must not be read or removed'
-    assert directories and all(not path.exists() for path in directories)
-
-
-@pytest.mark.parametrize('suffix,mime', [('.wav', 'audio/wav'), ('.ogg', 'audio/ogg'),
-                                         ('.flac', 'audio/flac'), ('.m4a', 'audio/mp4')])
-def test_honors_provider_output_extension(api, monkeypatch, suffix, mime):
-    def fake(text, output_path):
-        path = Path(output_path).with_suffix(suffix)
-        path.write_bytes(b'audio fixture')
-        return json.dumps({'success': True, 'file_path': str(path)})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
-    assert response.status_code == 200
-    assert response.json()['mime'] == mime
-    assert response.json()['url'].startswith(f'data:{mime};base64,')
-    assert response.headers['cache-control'] == 'no-store'
+    assert outside.read_bytes() == b'PRIVATE'
+    assert preexisting.read_bytes() == b'OLD'
+    assert all(not p.exists() for p in generated if mode != 'many_outside' or p.suffix != '.wav')
+    if mode == 'many_outside':
+        assert generated[-1].read_bytes() == AUDIO  # Unreturned file is untouched.
+    if mode == 'symlink':
+        assert (home / 'cache/audio/link.mp3').is_symlink()
 
 
 @pytest.mark.parametrize('size,status', [(16 * 1024 * 1024, 200), (16 * 1024 * 1024 + 1, 413)])
-def test_audio_size_limit(api, monkeypatch, size, status):
-    paths = []
-    def fake(text, output_path):
-        path = Path(output_path)
-        paths.append(path)
-        with path.open('wb') as output:
-            output.truncate(size)
-        return json.dumps({'success': True, 'file_path': output_path})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
-    assert response.status_code == status
-    assert all(not p.parent.exists() for p in paths)
+def test_audio_size_limit(api, size, status):
+    home = api[1]
+    def synth(text):
+        path = Path(output(home, b''))
+        with path.open('wb') as stream:
+            stream.truncate(size)
+        return types.SimpleNamespace(paths=(str(path),))
+    c, _ = client(api, DashboardServices(BoundServices(home, synth)))
+    assert post(c).status_code == status
+    assert not (home / 'cache/audio/tts_fixture.mp3').exists()
 
 
-def test_overlapping_requests_are_rejected_without_extra_synthesis(api, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
+def test_overlapping_requests_are_rejected(api):
     started, release = threading.Event(), threading.Event()
     calls = []
-    def fake(text, output_path):
+    def synth(text):
         calls.append(text)
         started.set()
         assert release.wait(5)
-        Path(output_path).write_bytes(b'ID3fixture')
-        return json.dumps({'success': True, 'file_path': output_path})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    def post():
-        return client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
+        return types.SimpleNamespace(paths=(output(api[1]),))
+    c, _ = client(api, DashboardServices(BoundServices(api[1], synth)))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(post)
+        first = pool.submit(post, c)
         assert started.wait(5)
         try:
-            second = pool.submit(post).result(timeout=3)
-            assert second.status_code == 429
-            assert len(calls) == 1
+            assert pool.submit(post, c).result(timeout=3).status_code == 429
+            assert calls == ['Attention']
         finally:
             release.set()
         assert first.result(timeout=5).status_code == 200
-    assert post().status_code == 200  # guard was released after success
+    assert post(c).status_code == 200
 
 
-def test_guard_released_after_provider_failure(api, monkeypatch):
-    def broken(text, output_path):
-        raise RuntimeError('private')
-    monkeypatch.setattr(api[0], '_synthesize', broken)
-    for _ in range(2):
-        assert client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'}).status_code == 502
-
-
-def test_provider_http_exception_cannot_leak_details(api, monkeypatch):
-    from fastapi import HTTPException
-    def fake(text, output_path):
-        raise HTTPException(400, 'SECRET private phrase')
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
-    assert response.status_code == 502
-    assert 'SECRET' not in response.text
-
-
-def test_adapter_calls_existing_tool_once_without_overrides(api, monkeypatch):
-    tools = types.ModuleType('tools.tts_tool')
-    calls = []
-    def configured_tool(*, text, output_path):
-        calls.append((text, output_path))
-        return '{"success":true}'
-    tools.text_to_speech_tool = configured_tool
-    monkeypatch.setitem(sys.modules, 'tools.tts_tool', tools)
-    # Reload to exercise the real lazy adapter rather than the fixture's stub.
-    spec = importlib.util.spec_from_file_location('attention_adapter', ROOT / 'dashboard/plugin_api.py')
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    assert module._synthesize('hello', 'safe-output.mp3') == '{"success":true}'
-    assert calls == [('hello', 'safe-output.mp3')]
-
-
-def test_unified_package_declares_desktop_and_backend_without_agent_tools():
-    import yaml
-    assert (ROOT / 'plugin.yaml').is_file(), 'Missing plugin manifest'
-    manifest = yaml.safe_load((ROOT / 'plugin.yaml').read_text())
-    assert manifest['name'] == 'hermes-attention'
-    assert manifest['version'] == json.loads((ROOT / 'package.json').read_text())['version']
-    assert manifest['requires_hermes'] == '>=0.23.1'
-    assert (ROOT / 'desktop/plugin.js').is_file()
-    assert manifest['provides_tools'] == []
-    assert manifest['provides_hooks'] == []
-    dashboard = json.loads((ROOT / 'dashboard/manifest.json').read_text())
-    assert dashboard['name'] == manifest['name']
-    assert dashboard['version'] == '1.1.0'
-    assert dashboard['api'] == 'plugin_api.py'
-    assert dashboard['tab']['hidden'] is True
-    spec = importlib.util.spec_from_file_location('attention_registration', ROOT / '__init__.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    class NoRegistrations:
-        def __getattr__(self, name):
-            raise AssertionError('Backend must not register tools or hooks')
-    assert module.register(NoRegistrations()) is None
-
-
-def test_unsupported_output_type_is_not_served(api, monkeypatch):
-    def fake(text, output_path):
-        path = Path(output_path).with_suffix('.html')
-        path.write_text('<script>not audio</script>')
-        return json.dumps({'success': True, 'file_path': str(path)})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
-    assert response.status_code == 502
-
-
-def test_cache_failure_does_not_leave_guard_locked(api):
-    (api[1] / 'cache').write_bytes(b'not a directory')
-    for _ in range(2):
-        response = client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'})
-        assert response.status_code == 502
-
-
-def test_sequential_requests_use_different_directories(api, monkeypatch):
+@pytest.mark.parametrize('language', ['auto', 'pl-PL'])
+def test_late_timeout_cleanup_and_guard(api, monkeypatch, language):
+    module, home = api
+    started, release = threading.Event(), threading.Event()
     paths = []
-    def fake(text, output_path):
-        path = Path(output_path)
+    def synth(text, path=None, voice=None):
+        path = Path(path or output(home))
+        path.write_bytes(AUDIO)
         paths.append(path)
-        path.write_bytes(b'ID3fixture')
-        return json.dumps({'success': True, 'file_path': str(path)})
-    monkeypatch.setattr(api[0], '_synthesize', fake)
-    for _ in range(2):
-        assert client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'}).status_code == 200
-    assert paths[0].parent != paths[1].parent
-    assert all(not path.parent.exists() for path in paths)
+        started.set()
+        assert release.wait(5)
+        return types.SimpleNamespace(paths=(str(path),))
+    monkeypatch.setattr(module, '_synthesize_edge', synth)
+    c, _ = client(api, DashboardServices(BoundServices(home, synth)))
+    monkeypatch.setattr(module, 'SYNTHESIS_TIMEOUT_SECONDS', 0.02)
+    try:
+        assert post(c, {'text': 'test', 'language': language}).status_code == 504
+        assert started.wait(1) and paths[0].is_file()
+        assert post(c).status_code == 429
+    finally:
+        release.set()
+    deadline = time.monotonic() + 2
+    while module._guard.locked() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not module._guard.locked()
+    assert not paths[0].exists()
+    monkeypatch.setattr(module, 'SYNTHESIS_TIMEOUT_SECONDS', 90)
+    assert post(c).status_code == 200
 
 
-@pytest.mark.parametrize('language', [None, 'auto'])
-def test_auto_route_preserves_configured_tool_without_overrides(api, monkeypatch, language):
-    tools = types.ModuleType('tools.tts_tool')
-    calls = []
-    def configured_tool(*, text, output_path):
-        calls.append(text)
-        Path(output_path).write_bytes(b'ID3fixture')
-        return json.dumps({'success': True, 'file_path': output_path})
-    tools.text_to_speech_tool = configured_tool
-    monkeypatch.setitem(sys.modules, 'tools.tts_tool', tools)
-    # Restore only the adapter; a real provider can never be invoked by this fake.
-    spec = importlib.util.spec_from_file_location('attention_auto', ROOT / 'dashboard/plugin_api.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(api[0], '_synthesize', module._synthesize)
-    body = {'text': 'Unchanged phrase'}
-    if language is not None:
-        body['language'] = language
-    response = client(api).post('/api/plugins/hermes-attention/synthesize', json=body)
-    assert response.status_code == 200, response.text
-    assert calls == ['Unchanged phrase']
-    assert {k: response.json()[k] for k in ('language', 'voice', 'engine')} == {
-        'language': 'auto', 'voice': None, 'engine': 'hermes-configured'}
+def test_provider_error_and_timeout_are_sanitized(api):
+    for error, status in [(RuntimeError('SECRET'), 502), (TimeoutError('SECRET'), 504),
+                          (HTTPException(400, 'SECRET'), 502)]:
+        def fail(text):
+            raise error
+        c, _ = client(api, DashboardServices(BoundServices(api[1], fail)))
+        response = post(c)
+        assert response.status_code == status
+        assert 'SECRET' not in response.text
+        assert not api[0]._guard.locked()
 
 
 EXPECTED_VOICES = {
@@ -305,7 +303,7 @@ def test_explicit_route_uses_fixed_edge_voice_without_changing_text(api, monkeyp
             paths.append(Path(output_path))
             Path(output_path).write_bytes(b'ID3edge fixture')
     monkeypatch.setattr(sys.modules['edge_tts'], 'Communicate', Communication)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize',
+    response = client(api)[0].post('/api/plugins/hermes-attention/synthesize',
                                 json={'text': text, 'language': language})
     assert response.status_code == 200, response.text
     data = response.json()
@@ -321,14 +319,14 @@ def test_explicit_route_uses_fixed_edge_voice_without_changing_text(api, monkeyp
 @pytest.mark.parametrize('language', [None, '', 'pl', 'pl-pl', 'PL-PL', 'en', 'ru-RU',
                                      'zh-CN', '../pl-PL', 'en-US-AriaNeural', 1, True, ['pl-PL']])
 def test_language_selection_is_a_strict_whitelist(api, language):
-    response = client(api).post('/api/plugins/hermes-attention/synthesize',
+    response = client(api)[0].post('/api/plugins/hermes-attention/synthesize',
                                json={'text': 'ok', 'language': language})
     assert response.status_code == 422
     assert not (api[1] / 'cache').exists()
 
 
 def test_capabilities_are_static_and_describe_selection_without_synthesis(api):
-    response = client(api).get('/api/plugins/hermes-attention/capabilities')
+    response = client(api)[0].get('/api/plugins/hermes-attention/capabilities')
     assert response.status_code == 200, response.text
     assert response.json() == {
         'languages': ['auto', *EXPECTED_VOICES],
@@ -342,45 +340,6 @@ def test_capabilities_are_static_and_describe_selection_without_synthesis(api):
         'translates_text': False,
     }
     assert not (api[1] / 'cache').exists()
-
-
-@pytest.mark.parametrize('language', ['auto', 'pl-PL'])
-def test_request_timeout_keeps_guard_and_directory_until_worker_finishes(api, monkeypatch, language):
-    import threading
-    import time
-    module, home = api
-    release = threading.Event()
-    paths = []
-    def stalled(*args):
-        path = Path(args[1])
-        paths.append(path)
-        # Recovery must allow ordinary scheduling and file I/O beyond 30 ms.
-        if release.is_set():
-            time.sleep(0.05)
-        path.write_bytes(b'ID3partial')
-        release.wait(1)
-        return json.dumps({'success': True, 'file_path': str(path)})
-    normal_timeout = module.SYNTHESIS_TIMEOUT_SECONDS
-    monkeypatch.setattr(module, 'SYNTHESIS_TIMEOUT_SECONDS', 0.03, raising=False)
-    monkeypatch.setattr(module, '_synthesize', stalled)
-    monkeypatch.setattr(module, '_synthesize_edge', stalled)
-    try:
-        start = time.monotonic()
-        response = client(api).post('/api/plugins/hermes-attention/synthesize',
-                                   json={'text': 'ok', 'language': language})
-        assert response.status_code == 504, response.text
-        assert time.monotonic() - start < 0.5
-        assert paths and paths[0].parent.exists()
-        assert client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'}).status_code == 429
-    finally:
-        release.set()
-    deadline = time.monotonic() + 2
-    while module._guard.locked() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not module._guard.locked()
-    assert all(not p.parent.exists() for p in paths)
-    monkeypatch.setattr(module, 'SYNTHESIS_TIMEOUT_SECONDS', normal_timeout)
-    assert client(api).post('/api/plugins/hermes-attention/synthesize', json={'text': 'ok'}).status_code == 200
 
 
 def test_default_synthesis_deadline_is_ninety_seconds(api):
@@ -417,9 +376,63 @@ def test_provider_timeout_is_sanitized_as_gateway_timeout(api, monkeypatch):
             path.write_bytes(b'ID3partial')
             raise TimeoutError('SECRET private path')
     monkeypatch.setattr(sys.modules['edge_tts'], 'Communicate', Communication)
-    response = client(api).post('/api/plugins/hermes-attention/synthesize',
+    response = client(api)[0].post('/api/plugins/hermes-attention/synthesize',
                                json={'text': 'ok', 'language': 'en-US'})
     assert response.status_code == 504, response.text
     assert 'SECRET' not in response.text
     assert paths and all(not p.parent.exists() for p in paths)
     assert not api[0]._guard.locked()
+
+
+def test_real_sdk_plugin_registration():
+    import yaml
+    assert (ROOT / 'plugin.yaml').is_file(), 'Missing plugin manifest'
+    manifest = yaml.safe_load((ROOT / 'plugin.yaml').read_text())
+    assert manifest['name'] == 'hermes-attention'
+    assert manifest['version'] == json.loads((ROOT / 'package.json').read_text())['version']
+    assert manifest['requires_hermes'] == '>=1.1.0'
+    assert (ROOT / 'desktop/plugin.js').is_file()
+    assert manifest['provides_tools'] == []
+    assert manifest['provides_hooks'] == []
+    dashboard = json.loads((ROOT / 'dashboard/manifest.json').read_text())
+    assert dashboard['name'] == manifest['name']
+    assert dashboard['version'] == '1.1.0'
+    assert dashboard['api'] == 'plugin_api.py'
+    assert dashboard['tab']['hidden'] is True
+    spec = importlib.util.spec_from_file_location('attention_registration', ROOT / '__init__.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert isinstance(module.plugin, Plugin)
+    assert module.plugin.tools == ()
+    assert module.plugin.subscriptions == ()
+
+@pytest.mark.parametrize('language', ['auto', 'pl-PL'])
+def test_cache_link_outside_profile_is_rejected_before_synthesis(api, language, monkeypatch):
+    home = api[1] / 'profile'
+    home.mkdir()
+    other = api[1] / 'other'
+    other.mkdir()
+    try:
+        (home / 'cache').symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip('Creating symbolic links is not permitted')
+    calls = []
+    monkeypatch.setattr(api[0], '_synthesize_edge', lambda *args: calls.append(args))
+    c, _ = client(api, DashboardServices(BoundServices(home, calls.append)))
+    assert post(c, {'text': 'test', 'language': language}).status_code == 502
+    assert calls == []
+    assert not list(other.iterdir())
+
+
+def test_invalid_sdk_paths_do_not_lock_worker(api):
+    c, _ = client(api, DashboardServices(BoundServices(api[1], lambda text: types.SimpleNamespace(paths=None))))
+    assert post(c).status_code == 502
+    assert not api[0]._guard.locked()
+
+
+def test_no_posix_open_flags_required(api, monkeypatch):
+    for flag in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'):
+        monkeypatch.delattr(os, flag, raising=False)
+    c, _ = client(api, DashboardServices(BoundServices(api[1], lambda text:
+        types.SimpleNamespace(paths=(output(api[1]),)))))
+    assert post(c).status_code == 200
