@@ -197,6 +197,10 @@ function audioRecord(key,value) {
   })
 }
 
+function gatewayProfile(){
+  return sdk.host.state?.gatewayProfile?.get() || sdk.host.state?.profile?.get() || 'default'
+}
+
 export class AttentionRuntime {
   constructor(ctx) {
     this.ctx=ctx;this.settings=this.readSettings();this.queue=new AlarmQueue(this.settings)
@@ -221,7 +225,7 @@ export class AttentionRuntime {
   t(key,...args){return this.ctx.i18n?.t?this.ctx.i18n.t(key,...args):translate('en',key,...args)}
   readSettings(){return normaliseSettings(this.ctx.storage.get('settings',null),{text:this.t('defaultPhrase')})}
   track(e){
-    const scope={connectionId:e.connectionId || sdk.host.state?.connectionId?.get() || 'local',profile:e.profile || sdk.host.state?.profile?.get() || 'default',session_id:e.session_id}
+    const scope={connectionId:e.connectionId || sdk.host.state?.connectionId?.get() || 'local',profile:e.profile || gatewayProfile(),session_id:e.session_id}
     const key=this.queue.scope(scope);let record=this.scopes.get(key)
     if(!record){record={...scope,touched:Date.now(),verified:Date.now()};this.scopes.set(key,record)}else record.touched=Date.now()
     if(typeof e.session_key==='string'&&e.session_key)record.resumeId=e.session_key
@@ -229,7 +233,7 @@ export class AttentionRuntime {
   }
   async rpc(scope,method,params){
     const route=this.routes.find(r=>r.connectionId===scope.connectionId&&r.profile===scope.profile)
-    const query=()=>route&&sdk.host.requestProfile?sdk.host.requestProfile(route,method,{...params,profile:scope.profile},12000):scope.connectionId===(sdk.host.state?.connectionId?.get()||'local')&&scope.profile===(sdk.host.state?.profile?.get()||'default')&&sdk.host.request?sdk.host.request(method,{...params,profile:scope.profile}):Promise.reject(new AttentionError('noRoute'))
+    const query=()=>route&&sdk.host.requestProfile?sdk.host.requestProfile(route,method,{...params,profile:scope.profile},12000):scope.connectionId===(sdk.host.state?.connectionId?.get()||'local')&&scope.profile===gatewayProfile()&&sdk.host.request?sdk.host.request(method,{...params,profile:scope.profile}):Promise.reject(new AttentionError('noRoute'))
     if(sdk.queryClient?.fetchQuery)return sdk.queryClient.fetchQuery({queryKey:[ID,scope.connectionId,scope.profile,method,params.session_id || 'live'],queryFn:query,staleTime:0,retry:false})
     return query()
   }
@@ -242,7 +246,7 @@ export class AttentionRuntime {
       if(typeof owner?.connectionId==='string'&&owner.connectionId&&typeof owner.profile==='string'&&owner.profile&&typeof session_id==='string'&&session_id)this.track({...owner,session_id,session_key:sdk.host.state?.focusedStoredSessionId?.get()})
       if(Date.now()-this.lastInventory>30000){
         if(sdk.host.profileRoutes)this.routes=await sdk.host.profileRoutes()
-        const current={connectionId:sdk.host.state?.connectionId?.get() || 'local',profile:sdk.host.state?.profile?.get() || 'default'}
+        const current={connectionId:sdk.host.state?.connectionId?.get() || 'local',profile:gatewayProfile()}
         try{
           const result=await this.rpc(current,'session.active_list',{})
           for(const row of result.sessions || [])if(row.running || ['starting','waiting','working','streaming','resuming'].includes(row.status))this.track({...current,session_id:row.session_id || row.id,session_key:row.session_key})

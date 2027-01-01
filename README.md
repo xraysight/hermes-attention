@@ -10,6 +10,8 @@ Hermes Attention supports local gateways and remote gateways connected to Hermes
 
 ![Hermes Attention settings with sound alerts, sound presets, volume, repeat interval and speech options](docs/assets/hermes-attention-settings.png)
 
+Attention checks the active gateway for missed decisions and checks the focused chat separately, even when it belongs to a different machine or profile. It does not poll every saved connection.
+
 ## What you can do
 
 - Choose **Ding** for a single chime, **Call** for a telephone-style ring, or **Urgent** for a rapid alarm.

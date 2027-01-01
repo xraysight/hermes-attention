@@ -88,6 +88,25 @@ test('poll discovers a focused remote batch question while the active gateway re
  assert.equal(r.queue.rows()[0].connectionId,remote.connectionId);assert.equal(r.queue.rows()[0].sessionId,'synthetic-remote-session');assert.equal(calls.filter(call=>call.method==='session.resume').length,1);
  disposers.forEach(fn=>fn());
 });
+for(const direct of [false,true])test(`local approvals survive remote focus via ${direct?'socket':'registry'}`,async()=>{
+ const local={connectionId:'local',profile:'default'},remote={connectionId:'studio',profile:'ops'},calls=[];
+ const atom=value=>({get:()=>value});
+ const request=async(route,method,params)=>{
+  calls.push([route.connectionId,params.profile,method,params.session_id]);
+  if(method==='session.active_list')return {sessions:[{id:'L',status:'waiting'}]};
+  return {session_id:params.session_id,running:true,prompts:route===local?[{kind:'approval',prompt_id:'p'}]:[],open_requests:[]};
+ };
+ const host={state:{connectionId:atom(local.connectionId),gatewayProfile:atom(local.profile),profile:atom(remote.profile),focusedSessionOwner:atom(remote),focusedSessionId:atom('R')},
+  profileRoutes:async()=>direct?[remote]:[local,remote,{...local,profile:'ops'}],requestProfile:request,
+  request:(method,params)=>request(local,method,params)};
+ let listener;
+ const {Runtime}=load({sdk:{host}}),r=new Runtime({storage:{get:(k,f)=>f},onEvent:(_,fn)=>{listener=fn},setInterval(){},onDispose(){}});
+ await r.poll();
+ assert.deepEqual(calls,[['local','default','session.active_list',undefined],['studio','ops','session.resume','R'],['local','default','session.resume','L']]);
+ assert.equal(r.queue.rows().length,1);assert.equal(r.queue.rows()[0].profile,'default');
+ listener(event('approval.settled','p',{session_id:'L',profile:undefined}));
+ assert.equal(r.queue.rows().length,0);
+});
 test('focused remote requests settle through snapshots without depending on another inventory scan',async()=>{
  const local={connectionId:'local',profile:'default'},remote={connectionId:'synthetic-remote',profile:'default'},calls=[],disposers=[];
  let focused=false,pending=true;const host={state:{connectionId:{get:()=>local.connectionId},profile:{get:()=>local.profile},focusedSessionOwner:{get:()=>focused?remote:null},focusedSessionId:{get:()=>focused?'synthetic-remote-session':null}},profileRoutes:async()=>[local,remote],requestProfile:async(route,method,params)=>{
